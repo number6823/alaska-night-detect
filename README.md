@@ -1,30 +1,188 @@
 # alaska-night-detect
 
-한국어 요청 한 줄로 야간 보행자·자전거 사진을 모으고, 걸러내고, YOLO 라벨까지 만드는 학습 데이터 자동 준비 파이프라인입니다.
+야간 보차혼용도로·골목길에서 **일반 승용차 후방 카메라**로 보행자와 자전거를 감지하고, 거리별로 경고음을 내는 시스템입니다. 감지·경고음·기록·웹 화면이 모두 **Jetson Nano 한 대에서 인터넷 없이** 돌아갑니다.
 
-- **기간**: 2026-10-27 ~ 진행 중
+- **기간**: 2026-10-27 ~ 2026-11-27 (최종 발표 11/27)
 - **팀**: 알래스카 알아서해스카
 
-| 이름 | 역할 | 폴더 |
-|------|------|------|
-| 강민철 | 도구 1: 자동 수집·정리 | `collector/` |
-| 변성진 | 도구 2: 자동 라벨링, 깃 관리 | `labeler/` |
-| 최수창 | 팀장, 훅·에이전트, 도구 연결 | `agent/` |
+| 이름 | 역할 | 주요 폴더 |
+|------|------|-----------|
+| 강민철 | 사진 수집·CLIP 필터, 후방 촬영, Jetson·TensorRT 세팅 | `collector/` |
+| 변성진 | 자동 라벨·검수, 학습·평가, 웹 뼈대, 깃 관리 | `labeler/`, `training/`, `web/` |
+| 최수창 (팀장) | 거리 경보 규칙, 서버·Jetson 배포, 평가·PR 리뷰, 운전자·관리자 화면 | `alarm/`, `runner/`, `server/`, `deploy/`, `agent/` |
 
 ## 해결하려는 문제
 
-야간 학습 데이터는 라이선스를 확인할 수 있는 사진을 모으기 어렵고, 모은 뒤에도 사람이 거르고 라벨을 그리는 데 시간이 많이 듭니다. 이 프로젝트는 출처와 라이선스를 기록하며 사진을 모으고, 사람이 검수할 사진과 고칠 박스를 줄이는 것을 목표로 합니다.
+보행자 교통사고 피해자는 주간이 야간보다 약 1.5배 많지만, 보행자 **사망**은 51.2%가 야간에 납니다(도로교통공단 집계, 매일경제 2025.10.1 보도 기준). 출발하거나 후진할 때 차 뒤는 운전자의 사각이고, 어두운 옷의 보행자나 등 없는 자전거는 후방 화면으로도 잘 보이지 않습니다.
+
+그래서 차 뒤의 사람·자전거가 다가오면 소리로 알려 줍니다.
+
+| 거리 | 경고음 |
+|------|--------|
+| 5.5m | 삐 |
+| 3m | 삐삐 |
+| 2m | 삐삐삐 |
+
+사용자 예시는 골목에 차를 세웠다가 다시 타서 출발하는 **야간 택배 기사**, 어두운 골목에서 출차하는 **야간 출근자**입니다. 시연은 미리 찍은 후방 영상으로 했고, 실차 장착은 아직 하지 않았습니다.
+
+## 시스템 구조
+
+```
+후방 카메라(또는 영상) → 감지 YOLO11n (TensorRT FP16, 입력 480)
+                       → 거리 단계 (발 위치 → 5.5 · 3 · 2m)
+                       → 경고음 (삐 · 삐삐 · 삐삐삐)
+                       ↓
+                       기록 (시각 · 종류 · 신뢰도 · 캡처) → 웹 화면 (운전자 / 관리자)
+```
+
+- 모두 Jetson Nano 한 대 안에서 돌고, 인터넷이 필요 없습니다.
+- 경고음은 `runner`가 직접 냅니다. **서버가 죽어도 경고음은 멈추지 않습니다.**
+- 거리는 박스 아래 끝(발 위치)으로 정하고, 5.5m·3m·2m에 서서 찍은 거리기준 영상으로 보정했습니다.
+- 한 프레임만 튄 오탐에 경보가 깜빡이지 않도록 **최근 3프레임 중 2번** 잡혀야 울립니다(3프레임 ≈ 0.2초).
 
 ## 결과
 
-| 지표 | 값 | 기준 |
-|------|-----|------|
-| 자동 확정 박스 정답률 | **92.8%** (206/222) | conf 0.7 이상 박스 중 IoU 0.5로 정답과 맞은 비율 |
-| 전체 박스 중 자동 확정 비율 | **40.6%** (222/547) | 이 박스들은 사람이 고칠 필요를 줄이는 대상 |
+학습에 쓰지 않은 **정답용 103장**(시연 영상 프레임을 세 명이 처음부터 라벨)과, 같은 영상의 **경보 이벤트 19개**로 쟀습니다. 최종 모델은 `v13 last`(yolo11n, 입력 480)입니다.
 
-정답 세트 gt100(100장), `yolo11n`, 입력 크기 640 기준입니다. 기준값을 같은 gt100에서 골랐기 때문에 이 수치는 낙관적일 수 있습니다.
+| 지표 | 결과 | 목표 | |
+|------|------|------|---|
+| 전체 놓침률 (낮을수록 좋음) | **0.239** | 0.3 이하 | 달성 |
+| 박스 F1 | **82.4%** | 90% | 미달 |
+| mAP50 | 0.873 | - | |
+| 경보 이벤트 | **19 / 19** 울림 | - | |
+| 빈 구간 오경보 | 1.6초 | - | |
+| Jetson 처리 속도 | 모델 추론 16.5fps, 전체 시연 약 13.5fps (10W) | 경보 규칙에 필요한 10fps | 여유 있음 |
 
-## 전체 흐름
+모델별 비교 (정답용 103장)
+
+| 모델 | F1 | mAP50 | 전체 놓침률 | 자전거 놓침률 |
+|------|----|-------|-------------|---------------|
+| v12 (입력 640, 참고) | 0.798 | 0.812 | 0.188 | 0.294 |
+| v12 (입력 480) | 0.764 | 0.714 | 0.265 | 0.500 |
+| **v13 last (입력 480, 최종)** | **0.824** | **0.873** | 0.239 | 0.441 |
+
+> 평가 영상이 하나이고 시연과 같은 클립이라, 작은 차이는 단정하지 않습니다. 경보 규칙의 기준값도 같은 영상에서 골랐기 때문에 낙관적일 수 있습니다.
+
+## 만든 과정
+
+```
+① 수집      필요한 사진만 선별 (CLIP 필터)
+② 자동 라벨  모델이 박스 초안
+③ 검수·촬영  후방 밤 장면 직접 촬영, 얼굴 모자이크
+④ 학습      자전거 보강 후 재학습
+⑤ 평가      학습과 분리된 정답지 + 경보 이벤트
+⑥ 배포      Jetson 오프라인 단독 실행 (TensorRT, Docker)
+⑦ 경보·기록·화면  서버가 꺼져도 경고 유지
+⑧ 오경보 표시  재학습 자료로 내보내기 → ④로 돌아감
+```
+
+| 날짜 | 일정 |
+|------|------|
+| 10/27 | 시작 (미니 프로젝트: 수집·라벨 도구) |
+| 11/13 | 중간 발표 |
+| 11/20 | 개발 마감 |
+| 11/23~24 | 최종 모델 확정 |
+| 11/27 | 최종 발표 |
+
+### 데이터
+
+| 구분 | 장수 | 용도 |
+|------|------|------|
+| v12 기본 학습 데이터 | 3,187 | 학습 |
+| BDD 자전거 보강 (직접 검수) | 182 | 학습 |
+| **최종 학습 데이터** | **3,369** | |
+| 정답용 | 103 | 평가 전용, 학습에 안 씀 |
+| 스톡 영상 | 105 | 보조, 평가에 안 씀 |
+
+- 같은 영상의 프레임은 학습·평가에 섞지 않았습니다(파일명 기준으로 확인).
+- 검수하지 않은 자동 라벨 초안을 그대로 쓰면 오탐이 약 6배로 늘어 뺐습니다.
+- ExDark 데이터셋 참고: Loh & Chan, CVIU 2019.
+
+## 기술 판단
+
+시도해 보고 결과에 따라 정한 내용입니다.
+
+| 영역 | 판단 | 근거 |
+|------|------|------|
+| 경보 규칙 | 3프레임 중 2번이면 울림 | 2프레임 중 1번보다 빈 구간 오경보 1초 짧고(3.6 → 2.6초) 19개 모두 울림. 4프레임 중 3번은 1개 놓침 |
+| 학습 | 옵티마이저를 SGD로 직접 지정 | `optimizer=auto`가 넣은 `lr0`를 무시함. 지정 후 검증 mAP50 0.601 → 0.678 |
+| 학습 | 자전거 사진만 train에 3배 복사 | valid·test는 그대로 둬서 점수를 부풀리지 않음 |
+| 데이터 | 후방 야간 영상 직접 촬영 | 골목 mAP50 0.124 → 0.272 |
+| 데이터 | 아주 어두운 장면은 밝기 보정 대신 어두운 영상을 학습에 넣음 | 밝기 보정(감마·CLAHE)은 효과 없음 |
+| Jetson | yolo11n + TensorRT FP16 + 입력 480 | 8가지 조합 측정, `.pt` 640의 6.4fps → 17.3fps(약 2.7배). yolo11s는 최고 9.0fps로 부족 |
+| Jetson | 구형 JetPack 4 문제는 Docker 컨테이너로 해결 | |
+| 입력 크기 | 시연은 480 | 640보다 추론 약 1.4배 빠름(11.4 → 16.5fps). 대신 자전거 정확도가 떨어짐 |
+
+학습은 74에포크에서 조기 종료됐고(valid 손실이 오르지 않음), 처음 보는 정답 103장 mAP50 0.873이 학습 중 valid 약 0.89와 비슷해 뚜렷한 과적합은 없었습니다. valid가 32장뿐이라 단정하지는 않습니다. 실험 기록은 [docs/night-experiments.md](docs/night-experiments.md)에 있습니다.
+
+## 웹 화면
+
+| 주소 | 누구 | 내용 |
+|------|------|------|
+| `http://<Jetson IP>:8000/` | 운전자 | 감지 영상, 경고 단계, 위험율 |
+| `http://<Jetson IP>:8000/admin` | 관리자 | 감지 기록·캡처, 오경보 표시, 재학습 자료 내보내기, 신입 관리자 매뉴얼 |
+
+Jetson에 연결되지 않으면 관리자 화면에 '예시 기록'이 나옵니다. **로그인이 없으니** 신뢰하는 네트워크에서만 엽니다.
+
+## 실행
+
+모든 명령은 레포 맨 위 폴더에서 실행합니다. 레포 경로가 너무 길면 설치가 실패할 수 있으니 짧은 경로에 받으세요.
+
+**PC에서 영상으로 돌려 보기**
+
+```bash
+pip install -r labeler/requirements.txt -r server/requirements.txt
+python -m server                                  # 기록 서버 http://127.0.0.1:8000
+python -m runner --source demo.mp4 --realtime     # 다른 창에서. 감지 → 거리 단계 → 경고음
+```
+
+화면을 같이 보려면 먼저 `cd web && npm ci && npm run build`로 `web/dist`를 만듭니다.
+
+**Jetson Nano에서**
+
+```bash
+NAME=alaska_auto IMGSZ=480 IMAGE=<이미지 이름> REPO=<레포 경로> bash deploy/run_container.sh
+REPO=<레포 경로> bash deploy/swap_model.sh <새 모델.pt>   # 모델 교체 (TensorRT 변환 포함)
+```
+
+전원을 켜면 Docker가 컨테이너를 다시 켜고, server와 runner가 같이 시작됩니다. "준비 완료" 소리(올라가는 세 음)가 나면 동작 중입니다.
+
+## 폴더
+
+| 폴더 | 하는 일 | 자세히 |
+|------|---------|--------|
+| `collector/` | 사진 수집, 품질 검사, 중복 제거, CLIP 관련성 필터 | 아래 미니 프로젝트 |
+| `labeler/` | YOLO 자동 라벨, 정확도 평가, 데이터 나누기 | [labeler/CLAUDE.md](labeler/CLAUDE.md), [라벨 가이드](labeler/LABEL_GUIDE.md) |
+| `training/` | 학습, 프레임 추출, 얼굴 모자이크, 라벨 합치기, 배포 기준 평가 | 각 파일 맨 위 설명 |
+| `alarm/` | 거리 단계, 3프레임 중 2번 경보 규칙, 거리 기준값 | `alarm/levels.py` |
+| `runner/` | 카메라·영상 감지 → 거리 단계 → 경고음 → 기록 전송, 이벤트 평가 | [runner/README.md](runner/README.md) |
+| `server/` | 기록·캡처 저장(SQLite), 설정·상태 API, 오경보 내보내기 | [server/README.md](server/README.md) |
+| `web/` | 운전자·관리자 화면 (React, Vite) | [web/README.md](web/README.md) |
+| `deploy/` | Jetson 자동 시작, 컨테이너 실행, 모델 교체 | [deploy/README.md](deploy/README.md) |
+| `agent/` | 한국어 요청으로 수집·라벨을 부르는 에이전트 (미니 프로젝트) | 아래 미니 프로젝트 |
+| `docs/` | 중간 결과, 야간 실험, 오경보 재학습 절차, 발표 Q&A | [docs/](docs/) |
+
+## 한계
+
+- **자전거가 가장 약합니다.** 자전거 놓침률은 학습 전 0.77에서 0.441로 줄었지만 여전히 사람보다 높고, 자전거 탄 사람은 거리가 멀게 읽힙니다.
+- **평가 영상이 하나**이고 시연과 같은 클립입니다. 다른 장소·날씨에서는 재지 않았습니다.
+- **실차 검증 전**입니다. 시연은 미리 찍은 후방 영상이며, 사고 감소 효과는 단정하지 않습니다.
+- 오경보 → 재학습 루프는 만들었지만 **한 바퀴는 아직 돌려 보지 않았습니다**([docs/false-alarm-retraining.md](docs/false-alarm-retraining.md)).
+- 블루투스 스피커가 절전에서 깨어날 때 경고음 한 음이 빠질 수 있습니다.
+
+## 데이터와 개인정보
+
+- 수집은 라이선스를 확인할 수 있는 Wikimedia Commons와 Unsplash Lite만 씁니다.
+- Unsplash Lite 사진과 `metadata.csv`의 Unsplash 줄(설명·작가 이름 포함)은 공개하지 않고 `data/` 밖으로 내보내지 않습니다.
+- 직접 찍은 영상과 캡처에는 사람이 찍히므로 외부 사이트에 올리기 전에 `python -m training.blur_for_upload`로 얼굴을 모자이크합니다.
+- 영상, 이미지, 모델 파일(`*.pt`, `*.engine`), `data/`, `.env`는 레포에 올리지 않습니다.
+
+<details>
+<summary><b>미니 프로젝트: 학습 데이터 자동 준비 도구 (10/27 ~ 11/9)</b></summary>
+
+최종 프로젝트에 앞서, 한국어 요청 한 줄로 야간 보행자·자전거 사진을 모으고, 걸러내고, YOLO 라벨까지 만드는 도구를 만들었습니다. 이 도구로 만든 데이터와 라벨 초안이 최종 모델 학습의 출발점이 됐습니다.
+
+### 흐름
 
 ```
 "야간 자전거 수집해줘"
@@ -38,188 +196,47 @@
   ▼ agent: 수집·라벨·폐기 장수 보고
 ```
 
-## 기술 판단
+### 결과 (gt100, `yolo11n`, 입력 640)
 
-시도해 보고 결과에 따라 정한 내용입니다.
+| 지표 | 값 | 기준 |
+|------|-----|------|
+| 자동 확정 박스 정답률 | **92.8%** (206/222) | conf 0.7 이상 박스 중 IoU 0.5로 정답과 맞은 비율 |
+| 전체 박스 중 자동 확정 비율 | **40.6%** (222/547) | 사람이 고칠 필요를 줄이는 대상 |
+
+기준값을 같은 gt100에서 골랐기 때문에 낙관적일 수 있습니다.
 
 | 도구 | 판단 | 근거 |
 |------|------|------|
 | labeler | 조각 추론(SAHI)을 쓰지 않음 | gt100에서 F1 0.610 → 0.397 |
-| labeler | 야간 밝기 보정을 쓰지 않음 | 당시 기준(NMS 0.7) F1 0.602 대비 0.592~0.604, 효과 없음 |
+| labeler | 야간 밝기 보정을 쓰지 않음 | F1 0.602 대비 0.592~0.604, 효과 없음 |
 | labeler | Sum 상위 40% 방식을 쓰지 않음 | 정답률 68.0%, 무작위 73.6%보다 낮음 |
-| collector | CLIP 프롬프트를 "밤인가"에서 "사진인가"와 "밤인가"로 나눔 | 처음 프롬프트로는 낮·실내의 진짜 사진 15장이 걸러짐 |
+| collector | CLIP 프롬프트를 "사진인가"와 "밤인가"로 나눔 | 처음 프롬프트로는 낮·실내의 진짜 사진 15장이 걸러짐 |
 
-## 빠른 실행
-
-```bash
-python -m agent.agent "야간 자전거 수집해줘"
-```
-
-검색어를 보여 주면 `y`로 승인합니다. 끝나면 수집·라벨·폐기 장수를 보고합니다. 처음이라면 아래 설치부터 진행하세요.
-
-<details>
-<summary><b>설치</b></summary>
-
-모든 명령은 레포 맨 위 폴더에서 실행합니다.
-
-**1. 레포 받기**
-
-레포 경로가 너무 길면 설치가 실패할 수 있으니 짧은 경로에 받으세요.
-
-```bash
-git clone https://github.com/number6823/alaska-night-detect.git
-```
-
-```bash
-cd alaska-night-detect
-```
-
-**2. 가상환경 만들기**
-
-conda 기준입니다. 환경 이름은 자유롭게 정해도 됩니다.
+### 설치와 실행
 
 ```bash
 conda create -n alaska python=3.11 -y
-```
-
-```bash
 conda activate alaska
+pip install -r collector/requirements.txt -r labeler/requirements.txt
+python -m agent.agent "야간 자전거 수집해줘"
 ```
 
-**3. 패키지 설치**
-
-```bash
-pip install -r collector/requirements.txt
-```
-
-```bash
-pip install -r labeler/requirements.txt
-```
-
-| 파일 | 패키지 | 쓰는 곳 |
-|------|--------|---------|
-| `collector/requirements.txt` | `requests`, `opencv-python`, `imagehash`, `open-clip-torch` | 수집, 품질 검사, 중복 제거, CLIP 필터 |
-| `labeler/requirements.txt` | `ultralytics` | YOLO 자동 라벨, 정확도 평가 |
-
-에이전트는 따로 설치할 것이 없고, 위 두 도구를 함께 씁니다.
-
-**4. 설치 확인**
-
-```bash
-python -c "import requests, cv2, imagehash, open_clip, ultralytics; print('설치 확인 완료')"
-```
-
-```bash
-python -m labeler --help
-```
-
-**5. GPU 사용 (선택)**
-
-GPU가 없어도 돌아가지만 CLIP 필터와 YOLO 라벨링이 느려집니다. 코드는 쓸 수 있는 GPU를 자동으로 사용합니다. 아래 명령이 `False`를 출력하는데 NVIDIA GPU가 있다면, [PyTorch 설치 안내](https://pytorch.org/get-started/locally/)에서 자기 CUDA 버전에 맞는 명령으로 `torch`를 다시 설치하세요.
-
-```bash
-python -c "import torch; print(torch.cuda.is_available())"
-```
-
-**6. Unsplash Lite 데이터셋 (선택)**
-
-없으면 Wikimedia Commons만 쓰고 `[건너뜀]`을 출력합니다. 쓰려면 약관을 읽은 뒤 각자 [데이터셋 zip](https://unsplash.com/data/lite/latest)을 받아 `data/unsplash_lite`에 풉니다. 파일로 주고받지 마세요. `keywords.tsv000`과 `photos.tsv000`이 이 폴더 바로 아래에 있어야 합니다.
-
-**7. 처음 실행할 때 받는 파일**
-
-아래 파일은 처음 실행할 때 자동으로 받으므로 인터넷이 필요합니다.
-
-| 파일 | 받는 때 |
+| 명령 | 하는 일 |
 |------|---------|
-| CLIP 가중치 ViT-B-32 (약 578MB) | 도구 1 첫 실행 |
-| `yolo11n.pt` | 도구 2 첫 실행 |
+| `python -c "from collector import run_collector; print(run_collector(['night bicycle']))"` | 수집만 (검색어마다 최대 10장) |
+| `python -m labeler run` | `data/images`를 자동 라벨 (`person=0`, `bicycle=1`) |
+| `python -m labeler eval` | 정답 세트와 비교해 `data/accuracy_report.md` 생성 |
 
-**API 키**
+- 처음 실행할 때 CLIP 가중치(약 578MB)와 `yolo11n.pt`를 자동으로 받으므로 인터넷이 필요합니다.
+- Unsplash Lite는 약관을 읽은 뒤 각자 [데이터셋 zip](https://unsplash.com/data/lite/latest)을 받아 `data/unsplash_lite`에 풉니다. 없으면 Wikimedia Commons만 씁니다.
+- GPU가 없어도 돌아가지만 느립니다. NVIDIA GPU가 있는데 `torch.cuda.is_available()`이 `False`면 [PyTorch 설치 안내](https://pytorch.org/get-started/locally/)대로 `torch`를 다시 설치하세요.
 
-지금 코드는 API 키 없이 돌아가므로 `.env`를 만들지 않아도 됩니다. 나중에 키를 쓰게 되면 `.env`에만 넣고 레포에 올리지 마세요.
-
-</details>
-
-## 도구별 사용법
-
-### 도구 1: 수집 (collector)
-
-```bash
-python -c "from collector import run_collector; print(run_collector(['night bicycle']))"
-```
-
-검색어마다 최대 10장을 출처별로 나눠 받습니다(`count_per_query`로 변경). 한 출처가 실패하면 `[건너뜀]`을 출력하고 나머지 출처로 계속합니다. 걸러진 사진은 `data/removed`로 옮기고, 사유를 `data/metadata.csv`의 `removed_reason`에 적습니다.
-
-| 단계 | 사유 | 기준 |
+| 품질 단계 | 사유 | 기준 |
 |------|------|------|
 | 품질 (OpenCV) | `too_dark`, `blurry`, `unreadable` | 평균 밝기 5 미만, 라플라시안 분산 20 미만, 읽기 실패 |
 | 중복 (MD5, imagehash) | `duplicate`, `near_duplicate` | 파일 동일, pHash·dHash 거리 모두 10 이하 |
 | 관련성 (CLIP ViT-B-32) | `not_photo`, `not_night` | 사진 아님 점수 0.8 초과, 밤 점수 0.4 미만 |
 
-### 도구 2: 라벨링 (labeler)
+</details>
 
-```bash
-python -m labeler run
-```
-
-`data/images`의 사진을 `yolo11n.pt`로 라벨링합니다. 클래스는 `person=0`, `bicycle=1`만 씁니다.
-
-| 분류 | 조건 | 결과 |
-|------|------|------|
-| 자동 통과 | 모든 박스가 conf 0.7 이상 | 라벨 txt 저장 |
-| 검수 대기 | conf 0.7 미만 박스가 하나라도 있음 | 라벨 txt 저장, `review_queue.csv`에 기록 |
-| 폐기 | conf 0.25 이상 박스가 없음 | 라벨 없음, `review_queue.csv`에 기록 |
-
-### 정확도 평가
-
-```bash
-python -m labeler eval
-```
-
-정답 세트(`data/gt100/images`, `data/gt100/labels`)와 비교해 `data/accuracy_report.md`를 만듭니다. 정답 세트는 레포에 없습니다.
-
-gt100 측정값입니다. 설정은 `yolo11n`, 입력 크기 640, NMS 0.5, 확정 conf 0.7, 폐기 conf 0.25, IoU 0.5입니다. F1은 보고용이며 목표로 삼지 않습니다. 모두 기준값을 고른 gt100으로 잰 값이라 낙관적일 수 있습니다.
-
-| 항목 | 값 |
-|------|-----|
-| F1 | 0.610 (TP 403, FP 144, FN 371, precision 0.737, recall 0.521) |
-| 클래스별 F1 | person 0.605, bicycle 0.634 |
-| 야간·낮 F1 | 밤 0.612, 낮 0.597 |
-| AP50 | 0.584 (person 0.557, bicycle 0.612) |
-| 오류 종류 (TIDE) | Cls 1, Loc 85, Both 5, Dupe 0, Bkg 53, Miss 304 |
-| 사진 분류 | 라벨 92장 중 검수 73장(79.3%), 폐기 8장 |
-
-### 에이전트와 보조 도구 (agent)
-
-에이전트는 규칙 기반 키워드 사전으로 요청을 해석합니다. 사전에 있는 말은 `야간`, `자전거`, `사람`이며, 대상(`자전거`, `사람`)이 없으면 "해석 불가"로 끝납니다.
-
-| 파일 | 하는 일 | 실행 |
-|------|---------|------|
-| `agent/hook.py` | Claude Code `UserPromptSubmit` 훅용 스크립트. 수집 요청이면 검색어 후보를 한 줄 출력. 레포에 등록 설정은 없음 | `python agent/hook.py "야간 자전거 수집해줘"` |
-| `agent/preview.py` | 박스를 conf 기준으로 초록(확정)·빨강(확인 필요)으로 그린 미리보기 생성 | `python -m agent.preview` |
-| `agent/flir.py` | FLIR 정답(COCO JSON)을 YOLO txt로 변환. `bike` 클래스 이름은 실제 데이터로 아직 확인하지 않음 | `python -m agent.flir <coco_json> <out_dir>` |
-
-### 함수로 부르기
-
-최종 프로젝트의 웹 서버가 부를 수 있도록 함수 단위로 만들었습니다.
-
-```python
-from collector import run_collector
-from labeler import run_labeler
-
-collected = run_collector(["night bicycle"])
-labeled = run_labeler(collected["images_dir"])
-```
-
-## 데이터와 라이선스
-
-- 수집은 라이선스를 확인할 수 있는 Wikimedia Commons와 Unsplash Lite만 씁니다.
-- Unsplash Lite 사진과 `metadata.csv`의 Unsplash 줄(설명·작가 이름 포함)은 공개하지 않고 `data/` 밖으로 내보내지 않습니다.
-- 영상, 이미지, 모델 파일(`*.pt`)과 `.env`는 레포에 올리지 않습니다.
-
-## 앞으로의 계획
-
-- 모은 데이터로 야간 감지 모델 학습 (예정)
-- 도구를 부르는 웹 서버 (예정)
-
-팀 작업 규칙은 [CLAUDE.md](CLAUDE.md), labeler 세부 사항은 [labeler/CLAUDE.md](labeler/CLAUDE.md)를 참고하세요.
+팀 작업 규칙은 [CLAUDE.md](CLAUDE.md)를 참고하세요.
